@@ -18,6 +18,7 @@ register(User, { construct: true });
 register(User, { version: 2, migrate: (data, from) => (from < 2 ? { name: data.fullName } : data) });
 register(User, { construct: ['name'] });
 new Serializer({ construct: true });
+new Serializer({ detectChanges: true, onChange: ({ name }) => name.toUpperCase() });
 register(User, { serialize: (u) => u.name.length, deserialize: (n) => new User(n.toFixed()) });
 
 const text: string = serialize(new Same('Ada'), 2);

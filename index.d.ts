@@ -30,6 +30,13 @@ export interface SerializerOptions {
   onUnregistered?: 'throw' | 'plain';
   /** Default for the `construct` option of `register()`. Defaults to `false`. */
   construct?: boolean;
+  /** Store a hash of each class's source, to notice when a class has changed. Defaults to `false`. */
+  detectChanges?: boolean;
+  /**
+   * Called when loading data whose class has changed, once per class and load. Needs
+   * `detectChanges`. Logs a warning if not given; throw from it to refuse the data.
+   */
+  onChange?: (change: { name: string }) => void;
 }
 
 export class Serializer {

@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { Worker } = require('node:worker_threads');
 const lib = require('..');
 const { Serializer } = lib;
 
@@ -574,6 +576,151 @@ test('version problems are reported', () => {
   assert.throws(() => s.register(Admin, { version: 0 }), /whole number/);
   assert.throws(() => s.register(Admin, { version: 2, migrate: 'x' }), /must be a function/);
   assert.throws(() => s.register(Admin, { migrate: (d) => d }), /needs a version/);
+});
+
+// Two versions of the "same" class, as before and after a deploy.
+function saveThenLoad(Before, After, options = {}, registerOptions = {}) {
+  const changes = [];
+  const before = new Serializer({ detectChanges: true });
+  const after = new Serializer({ detectChanges: true, onChange: (c) => changes.push(c.name), ...options });
+  before.register(Before, 'Thing');
+  after.register(After, { name: 'Thing', ...registerOptions });
+  const out = after.deserialize(before.serialize([new Before(), new Before()]));
+  assert.ok(out.every((x) => x instanceof After));
+  return changes;
+}
+
+test('detectChanges reports a changed class once per load', () => {
+  const make = (body, Base = Object) => new Function('Base', `return class Thing extends Base { ${body} }`)(Base);
+  assert.deepEqual(saveThenLoad(make('a() {}'), make('a() {}')), []);
+  assert.deepEqual(saveThenLoad(make('a() {\r\n}'), make('a() {\n}')), []);
+  assert.deepEqual(saveThenLoad(make('a() {}'), make('b() {}')), ['Thing']);
+  // A change in a parent class counts too.
+  assert.deepEqual(saveThenLoad(make('', make('a() {}')), make('', make('b() {}'))), ['Thing']);
+  // A raised version already says that the class changed.
+  const migrate = (data) => data;
+  assert.deepEqual(saveThenLoad(make('a() {}'), make('b() {}'), {}, { version: 2, migrate }), []);
+});
+
+test('detectChanges sees the methods of constructor functions', () => {
+  const make = (result) => {
+    function Thing() {}
+    Thing.prototype.get = new Function(`return ${result}`);
+    return Thing;
+  };
+  assert.deepEqual(saveThenLoad(make(1), make(1)), []);
+  assert.deepEqual(saveThenLoad(make(1), make(2)), ['Thing']);
+});
+
+test('detectChanges is opt-in and can refuse data', () => {
+  assert.ok(!make(User).serialize(new User('Ada')).includes('$hash'));
+  const refuse = () => {
+    throw new Error('refused');
+  };
+  const s = new Serializer({ detectChanges: true, onChange: refuse });
+  s.register(User);
+  const user = new User('Ada');
+  user.address = user;
+  const text = s.serialize(user);
+  assert.match(text, /^\{"\$type":"User","\$hash":"[0-9a-f]{8}","\$id":1,"\$value"/);
+  assert.equal(s.deserialize(text).name, 'Ada');
+  assert.ok(make(User).deserialize(text) instanceof User);
+  assert.ok(s.decode({ $type: 'User', $value: {} }) instanceof User);
+  assert.throws(() => s.decode({ $type: 'User', $hash: 'other', $value: {} }), /refused/);
+  assert.throws(() => s.decode({ $type: 'User', $hash: 5, $value: {} }), /Invalid \$hash/);
+
+  const warnings = [];
+  const original = console.warn;
+  console.warn = (message) => warnings.push(message);
+  try {
+    const quiet = new Serializer({ detectChanges: true });
+    quiet.register(User);
+    quiet.decode({ $type: 'User', $hash: 'other', $value: {} });
+  } finally {
+    console.warn = original;
+  }
+  assert.match(warnings.join(), /class "User" has changed/);
+
+  assert.throws(() => new Serializer({ onChange() {} }), /needs detectChanges/);
+  assert.throws(() => new Serializer({ detectChanges: 1 }), /true or false/);
+  assert.throws(() => new Serializer({ detectChanges: true, onChange: 1 }), /must be a function/);
+});
+
+test('hooks can call the same serializer', () => {
+  const s = make(User);
+  s.register(Address, {
+    serialize: (a) => s.serialize(a.city),
+    deserialize: (text) => new Address(s.deserialize(text)),
+  });
+  const shared = { a: 1 };
+  const out = roundTrip([shared, new Address(new User(shared)), shared], s);
+  assert.equal(out[0], out[2]);
+  assert.ok(out[1].city instanceof User);
+});
+
+test('a failed call does not affect later ones', () => {
+  const s = make(User);
+  const user = new User('Ada');
+  const clean = s.serialize(user);
+  assert.throws(() => s.serialize([user, user, () => {}]));
+  assert.throws(() => s.deserialize(`[${clean},{"$ref":1}]`));
+  assert.equal(s.serialize(user), clean);
+  assert.equal(s.deserialize(clean).name, 'Ada');
+});
+
+test('arrays that shrink while being serialized', () => {
+  const list = [];
+  const first = {
+    get x() {
+      list.length = 1;
+      return 1;
+    },
+  };
+  list.push(first, 2, 3);
+  assert.deepEqual(roundTrip(list), [{ x: 1 }]);
+});
+
+test('shared memory is copied', () => {
+  const view = new Uint8Array(new SharedArrayBuffer(2));
+  view[0] = 7;
+  const out = roundTrip(view);
+  assert.equal(out[0], 7);
+  assert.ok(out.buffer instanceof ArrayBuffer);
+  assert.throws(() => lib.serialize(view.buffer), /Cannot serialize a SharedArrayBuffer/);
+});
+
+test('several worker threads at once', async () => {
+  const code = `
+    const { parentPort, workerData } = require('worker_threads');
+    const { Serializer } = require(workerData.lib);
+    const s = new Serializer({ detectChanges: true, onChange() { throw new Error('hash differs'); } });
+    s.register(eval(workerData.source));
+    parentPort.on('message', (json) => {
+      const user = s.decode(json);
+      user.name += '!';
+      parentPort.postMessage(s.encode(user));
+    });`;
+  const s = new Serializer({ detectChanges: true });
+  s.register(User);
+  const workerData = { lib: require.resolve('..'), source: `(${User})` };
+  await Promise.all(
+    Array.from({ length: 4 }, async (_, w) => {
+      const worker = new Worker(code, { eval: true, workerData });
+      try {
+        for (let i = 0; i < 25; i++) {
+          const user = new User(`${w}-${i}`);
+          user.address = user;
+          const reply = once(worker, 'message');
+          worker.postMessage(s.encode(user));
+          const out = s.decode((await reply)[0]);
+          assert.equal(out.greet(), `Hi, ${w}-${i}!`);
+          assert.equal(out.address, out);
+        }
+      } finally {
+        await worker.terminate();
+      }
+    })
+  );
 });
 
 // Random object graphs with shared references and cycles. Seeded, so failures are reproducible.
