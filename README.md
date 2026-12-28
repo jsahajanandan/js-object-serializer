@@ -154,7 +154,7 @@ register(Counter, {
 });
 ```
 
-An instance that uses hooks can't contain a circular reference to itself; this raises an error.
+Hooks must be synchronous. An instance that uses hooks can't contain a circular reference to itself; this raises an error.
 
 ## Errors
 
@@ -205,12 +205,44 @@ register(Person, {
 - The version is stored with each instance as `$version`. Data without one counts as version 1, so you can start using versions later, when you first need them.
 - `migrate` runs once per outdated instance, before the constructor or `deserialize` hook. It receives the saved properties, already restored (a `Date` is a `Date`), or whatever your `serialize` hook returned. It must return the new data.
 - Old data without a `migrate` function throws, and so does data from a newer version than the one registered.
-- Changes to a class are not detected automatically: you have to raise the version. Changing only methods doesn't need a new version.
+- You have to raise the version yourself, but you can [get a warning](#detecting-changes) when a class has changed. Changing only methods doesn't need a new version.
 - With `construct: [names]`, an outdated object that refers back to itself can't be restored and throws, because `migrate` needs all the data before the constructor runs.
 - `migrate` must be synchronous.
 - In circular structures, objects that `migrate` reaches through `data` may not be fully restored yet.
 
 If you rename a class, keep its stored name: `register(NewName, 'OldName')`.
+
+### Detecting changes
+
+A serializer can tell you when data was saved by different code for the same class, in case you forgot to raise the version:
+
+```js
+const serializer = new Serializer({
+  detectChanges: true,
+  onChange: ({ name }) => console.warn(`${name} has changed since this data was saved`),
+});
+```
+
+This stores a short hash of the source of each class and its parent classes as `$hash`. When it differs on loading, `onChange` is called once per class, and the object is then restored as usual. Throw from `onChange` to refuse the data instead. Without `onChange`, a warning is logged.
+
+It is a hint to go and look, not proof that the data doesn't fit:
+
+- Any edit counts, including to methods, comments and formatting. Minified and unminified builds of the same class also differ, so don't use it between, say, a browser and a server.
+- Changes to hooks, options and functions the class calls are not noticed.
+- Data without a hash, or from an older `version`, isn't checked.
+- It has no effect in JavaScript engines that don't keep source code, such as Hermes in React Native.
+
+## Concurrency
+
+Every call is synchronous and keeps its state to itself. Other async code can't run halfway through, and hooks can safely call the serializer again. A call that throws doesn't affect later ones.
+
+Threads don't share classes or registries, so each worker must `register` the classes it uses. Send `serialize()` or `encode()` output between threads:
+
+```js
+worker.postMessage(serialize(user)); // in the worker: deserialize(message)
+```
+
+A typed array over a `SharedArrayBuffer` is saved as a copy. If another thread is writing to it at that moment, the copy can mix old and new values, so synchronize first, for example with `Atomics`.
 
 ## Limitations
 

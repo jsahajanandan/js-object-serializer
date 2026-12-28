@@ -15,6 +15,7 @@
 
 const TYPE = '$type';
 const VERSION = '$version'; // only written when it isn't 1
+const HASH = '$hash'; // only written with detectChanges
 const VALUE = '$value';
 const ID = '$id';
 const REF = '$ref';
@@ -308,12 +309,59 @@ const RESERVED_NAMES = new Set(['Object', 'Array', 'Number', 'BigInt', 'undefine
 // Classes extending these can't be rebuilt with Object.create(); they need custom hooks.
 const TypedArray = Object.getPrototypeOf(Int8Array);
 const HOOK_ONLY_BASES = [Array, Map, Set, WeakMap, WeakSet, Date, RegExp, Promise, ArrayBuffer, DataView, TypedArray];
+HOOK_ONLY_BASES.push(Number, String, Boolean);
+if (typeof SharedArrayBuffer === 'function') HOOK_ONLY_BASES.push(SharedArrayBuffer);
 if (typeof URL === 'function') HOOK_ONLY_BASES.push(URL);
 
 // Built-ins that have no useful JSON form. Suggesting to register them would be misleading.
 const UNSUPPORTED = new Set(
   [Promise, WeakMap, WeakSet, Number, String, Boolean, Symbol, BigInt].map((ctor) => ctor.prototype)
 );
+if (typeof SharedArrayBuffer === 'function') UNSUPPORTED.add(SharedArrayBuffer.prototype);
+
+// ---------------------------------------------------------------------------
+// Class fingerprints, for detectChanges
+// ---------------------------------------------------------------------------
+
+const sourceOf = (fn) => Function.prototype.toString.call(fn);
+
+// The source of a class and its parents, up to the first built-in one.
+function classSource(cls) {
+  const parts = [];
+  for (let proto = cls.prototype; proto !== null; proto = Object.getPrototypeOf(proto)) {
+    const ctor = hasOwn(proto, 'constructor') ? proto.constructor : proto === cls.prototype ? cls : undefined;
+    if (typeof ctor === 'function') {
+      const source = sourceOf(ctor);
+      if (/\{\s*\[native code\]\s*\}\s*$/.test(source)) break;
+      parts.push(source);
+      if (source.startsWith('class')) continue;
+    }
+    // Methods added to a prototype by hand aren't part of the constructor's source.
+    for (const key of Object.getOwnPropertyNames(proto).sort()) {
+      const { value, get, set } = Object.getOwnPropertyDescriptor(proto, key);
+      for (const fn of [value, get, set]) {
+        if (typeof fn === 'function' && fn !== ctor) parts.push(`${key}:${sourceOf(fn)}`);
+      }
+    }
+  }
+  return parts.join('\n').replace(/\r\n/g, '\n');
+}
+
+// 32-bit FNV-1a. It only has to notice accidental changes, not resist deliberate ones.
+function hashText(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function classHash(entry) {
+  if (entry.hash === null) entry.hash = hashText(classSource(entry.cls));
+  return entry.hash;
+}
+
+function warnChanged({ name }) {
+  console.warn(`js-object-serializer: class "${name}" has changed since this data was saved`);
+}
 
 // ---------------------------------------------------------------------------
 // Encoding: value -> JSON-safe tree
@@ -448,7 +496,7 @@ class Encoder {
   }
 
   array(holder, key, value) {
-    const out = new Array(value.length);
+    const out = [];
     setOwn(holder, key, out);
     for (let i = 0; i < value.length; i++) this.child(out, i, value[i], i);
   }
@@ -456,6 +504,7 @@ class Encoder {
   instance(holder, key, value, entry) {
     const node = { [TYPE]: entry.name };
     if (entry.version !== 1) node[VERSION] = entry.version;
+    if (this.serializer._detectChanges) node[HASH] = classHash(entry);
     setOwn(holder, key, node);
     if (entry.serialize === null) {
       this.fields(node, value, entry.exclude);
@@ -545,6 +594,7 @@ class Decoder {
     this.refs = new Map(); // $id -> decoded value
     this.owners = new Map(); // $id -> node that defined it
     this.index = null;
+    this.changed = new Set(); // entries already reported to onChange
     this.path = [];
   }
 
@@ -634,7 +684,17 @@ class Decoder {
           `${entry.version}; pass a migrate function to register()`
       );
     }
+    if (version === entry.version) this.checkHash(entry, node);
     return version;
+  }
+
+  // Data from an older version is known to differ, so only the current version is checked.
+  checkHash(entry, node) {
+    if (!this.serializer._detectChanges || !hasOwn(node, HASH)) return;
+    if (typeof node[HASH] !== 'string') throw this.error(`Invalid $hash ${JSON.stringify(node[HASH])}`);
+    if (node[HASH] === classHash(entry) || this.changed.has(entry)) return;
+    this.changed.add(entry);
+    this.serializer._onChange({ name: entry.name });
   }
 
   migrate(entry, data, version) {
@@ -657,7 +717,11 @@ class Decoder {
       if (id !== undefined) this.refs.set(id, PENDING);
       let data = this.child(payload, new Label(`.<${entry.name} data>`));
       if (outdated) data = this.migrate(entry, data, version);
-      return this.track(id, entry.deserialize(data));
+      const value = entry.deserialize(data);
+      if (value instanceof Promise) {
+        throw this.error(`deserialize for "${entry.name}" must be synchronous, but it returned a Promise`);
+      }
+      return this.track(id, value);
     }
     if (!isObject(payload)) throw this.invalid(entry.name);
     if (entry.construct !== false) return this.constructed(entry, payload, id, version);
@@ -774,11 +838,14 @@ function sameOptions(entry, opts) {
 
 class Serializer {
   /**
-   * @param {{ onUnregistered?: 'throw' | 'plain', construct?: boolean }} [options]
+   * @param {{ onUnregistered?: 'throw' | 'plain', construct?: boolean, detectChanges?: boolean,
+   *   onChange?: (change: { name: string }) => void }} [options]
    *   onUnregistered: what to do with an instance of a class that isn't registered.
    *   'throw' (default) raises an error; 'plain' stores it as a plain object. Subclasses of
    *   built-ins such as Map always throw, because a plain object would lose their contents.
    *   construct: default for the `construct` option of register(). False unless given.
+   *   detectChanges: stores a hash of each class's source, to notice when it has changed.
+   *   onChange: called when it has, once per class and load. Logs a warning unless given.
    */
   constructor(options = {}) {
     const onUnregistered = options.onUnregistered === undefined ? 'throw' : options.onUnregistered;
@@ -789,6 +856,13 @@ class Serializer {
     if (typeof construct !== 'boolean') throw new TypeError('construct must be true or false');
     this._onUnregistered = onUnregistered;
     this._construct = construct;
+
+    const { detectChanges = false, onChange } = options;
+    if (typeof detectChanges !== 'boolean') throw new TypeError('detectChanges must be true or false');
+    if (onChange !== undefined && typeof onChange !== 'function') throw new TypeError('onChange must be a function');
+    if (onChange !== undefined && !detectChanges) throw new TypeError('onChange needs detectChanges: true');
+    this._detectChanges = detectChanges;
+    this._onChange = onChange === undefined ? warnChanged : onChange;
     this._byName = new Map(); // name -> entry
     this._byProto = new Map(); // prototype -> entry
   }
@@ -888,6 +962,7 @@ class Serializer {
       construct: opts.construct === undefined ? this._construct : isNameList ? [...opts.construct] : opts.construct,
       version: opts.version === undefined ? 1 : opts.version,
       migrate: opts.migrate === undefined ? null : opts.migrate,
+      hash: null, // computed when first needed
       errorBase: errorBase === undefined ? null : errorBase.ctor,
     };
     this._byName.set(name, entry);
