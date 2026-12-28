@@ -154,7 +154,7 @@ register(Counter, {
 });
 ```
 
-An instance that uses hooks can't contain a circular reference to itself; this raises an error.
+Hooks must be synchronous. An instance that uses hooks can't contain a circular reference to itself; this raises an error.
 
 ## Errors
 

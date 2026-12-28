@@ -612,6 +612,34 @@ test('detectChanges sees the methods of constructor functions', () => {
   assert.deepEqual(saveThenLoad(make(1), make(2)), ['Thing']);
 });
 
+test('detectChanges sees parents whose prototype was replaced', () => {
+  const make = (result) => {
+    function Parent() {}
+    Parent.prototype = { get: new Function(`return ${result}`) };
+    function Thing() {}
+    Thing.prototype = Object.create(Parent.prototype, { constructor: { value: Thing } });
+    return Thing;
+  };
+  assert.deepEqual(saveThenLoad(make(1), make(1)), []);
+  assert.deepEqual(saveThenLoad(make(1), make(2)), ['Thing']);
+});
+
+test('subclasses whose contents would be lost need hooks', () => {
+  for (const Base of [Number, String, Boolean, SharedArrayBuffer]) {
+    class Sub extends Base {}
+    assert.throws(() => new Serializer().register(Sub), /hooks/);
+    assert.throws(() => new Serializer({ onUnregistered: 'plain' }).serialize(new Sub(1)), /unregistered class Sub/);
+  }
+});
+
+test('async hooks are rejected', () => {
+  const s = new Serializer();
+  s.register(User, { serialize: async () => 1, deserialize: () => new User() });
+  s.register(Address, { serialize: () => 1, deserialize: async () => new Address() });
+  assert.throws(() => s.serialize(new User()), /Cannot serialize a Promise/);
+  assert.throws(() => s.deserialize(s.serialize(new Address())), /must be synchronous/);
+});
+
 test('detectChanges is opt-in and can refuse data', () => {
   assert.ok(!make(User).serialize(new User('Ada')).includes('$hash'));
   const refuse = () => {

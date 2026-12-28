@@ -309,6 +309,8 @@ const RESERVED_NAMES = new Set(['Object', 'Array', 'Number', 'BigInt', 'undefine
 // Classes extending these can't be rebuilt with Object.create(); they need custom hooks.
 const TypedArray = Object.getPrototypeOf(Int8Array);
 const HOOK_ONLY_BASES = [Array, Map, Set, WeakMap, WeakSet, Date, RegExp, Promise, ArrayBuffer, DataView, TypedArray];
+HOOK_ONLY_BASES.push(Number, String, Boolean);
+if (typeof SharedArrayBuffer === 'function') HOOK_ONLY_BASES.push(SharedArrayBuffer);
 if (typeof URL === 'function') HOOK_ONLY_BASES.push(URL);
 
 // Built-ins that have no useful JSON form. Suggesting to register them would be misleading.
@@ -328,12 +330,13 @@ function classSource(cls) {
   const parts = [];
   for (let proto = cls.prototype; proto !== null; proto = Object.getPrototypeOf(proto)) {
     const ctor = hasOwn(proto, 'constructor') ? proto.constructor : proto === cls.prototype ? cls : undefined;
-    if (typeof ctor !== 'function') continue;
-    const source = sourceOf(ctor);
-    if (/\{\s*\[native code\]\s*\}\s*$/.test(source)) break;
-    parts.push(source);
-    if (source.startsWith('class')) continue;
-    // The methods of a constructor function aren't part of its source.
+    if (typeof ctor === 'function') {
+      const source = sourceOf(ctor);
+      if (/\{\s*\[native code\]\s*\}\s*$/.test(source)) break;
+      parts.push(source);
+      if (source.startsWith('class')) continue;
+    }
+    // Methods added to a prototype by hand aren't part of the constructor's source.
     for (const key of Object.getOwnPropertyNames(proto).sort()) {
       const { value, get, set } = Object.getOwnPropertyDescriptor(proto, key);
       for (const fn of [value, get, set]) {
@@ -714,7 +717,11 @@ class Decoder {
       if (id !== undefined) this.refs.set(id, PENDING);
       let data = this.child(payload, new Label(`.<${entry.name} data>`));
       if (outdated) data = this.migrate(entry, data, version);
-      return this.track(id, entry.deserialize(data));
+      const value = entry.deserialize(data);
+      if (value instanceof Promise) {
+        throw this.error(`deserialize for "${entry.name}" must be synchronous, but it returned a Promise`);
+      }
+      return this.track(id, value);
     }
     if (!isObject(payload)) throw this.invalid(entry.name);
     if (entry.construct !== false) return this.constructed(entry, payload, id, version);
