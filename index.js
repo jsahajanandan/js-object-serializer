@@ -639,9 +639,15 @@ class Decoder {
 
   migrate(entry, data, version) {
     const migrated = entry.migrate(data, version);
-    if (entry.deserialize !== null ? migrated === undefined : !isObject(migrated)) {
-      throw this.error(`migrate for "${entry.name}" must return the migrated data`);
+    if (migrated instanceof Promise) {
+      throw this.error(`migrate for "${entry.name}" must be synchronous, but it returned a Promise`);
     }
+    // Hooks may use any kind of data. Otherwise properties are needed, which a Map, say, doesn't have.
+    const usable =
+      entry.deserialize !== null
+        ? migrated !== undefined
+        : isObject(migrated) && !HOOK_ONLY_BASES.some((base) => migrated instanceof base);
+    if (!usable) throw this.error(`migrate for "${entry.name}" must return the migrated data`);
     return migrated;
   }
 
@@ -720,7 +726,8 @@ class Decoder {
     if (!this.refs.has(id)) throw this.error(`Unresolved reference {"$ref":${id}}`);
     const value = this.refs.get(id);
     if (value === PENDING) {
-      throw this.error('Circular reference through a deserialize hook or constructor argument is not supported');
+      throw this.error('Circular reference through a deserialize hook or constructor argument is not supported ' +
+          '(when migrating a class that uses construct: [names], this applies to all its properties)');
     }
     return value;
   }

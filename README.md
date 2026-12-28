@@ -206,6 +206,8 @@ register(Person, {
 - `migrate` runs once per outdated instance, before the constructor or `deserialize` hook. It receives the saved properties, already restored (a `Date` is a `Date`), or whatever your `serialize` hook returned. It must return the new data.
 - Old data without a `migrate` function throws, and so does data from a newer version than the one registered.
 - Changes to a class are not detected automatically: you have to raise the version. Changing only methods doesn't need a new version.
+- With `construct: [names]`, an outdated object that refers back to itself can't be restored and throws, because `migrate` needs all the data before the constructor runs.
+- `migrate` must be synchronous.
 - In circular structures, objects that `migrate` reaches through `data` may not be fully restored yet.
 
 If you rename a class, keep its stored name: `register(NewName, 'OldName')`.

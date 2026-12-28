@@ -536,6 +536,31 @@ test('migrate runs before constructors and hooks, and works for errors', () => {
   assert.deepEqual(Object.keys(error), ['code']);
 });
 
+test('migrate results that would lose data are rejected', () => {
+  const load = (migrate) => () => {
+    const s = new Serializer();
+    s.register(User, { version: 2, migrate });
+    return s.decode({ $type: 'User', $value: {} });
+  };
+  assert.throws(load(async (data) => data), /must be synchronous/);
+  for (const result of [new Map([['name', 'Ada']]), [], null, 'x']) {
+    assert.throws(load(() => result), /must return the migrated data/);
+  }
+});
+
+test('cycles in outdated objects', () => {
+  const load = (construct) => {
+    const s = new Serializer();
+    s.register(User, { version: 2, migrate: (data) => data, construct });
+    return s.decode({ $type: 'User', $id: 1, $value: { name: 'Ada', address: { $ref: 1 } } });
+  };
+  for (const construct of [false, true]) {
+    const user = load(construct);
+    assert.equal(user.address, user);
+  }
+  assert.throws(() => load(['name']), /when migrating a class that uses construct/);
+});
+
 test('version problems are reported', () => {
   const s = new Serializer();
   s.register(User, { version: 2 });
