@@ -1,0 +1,41 @@
+{
+  "name": "js-object-serializer",
+  "version": "1.0.0",
+  "description": "Serialize and unserialize objects when classes are involved",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "tsc -p typecheck",
+    "prepublishOnly": "npm test && npm run typecheck"
+  },
+  "engines": {
+    "node": ">=16.17"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jsahajanandan/js-object-serializer.git"
+  },
+  "keywords": [
+    "json",
+    "serialize",
+    "deserialize",
+    "class",
+    "prototype"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
