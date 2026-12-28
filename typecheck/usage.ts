@@ -15,6 +15,7 @@ register(Shape);
 register(Single);
 register(User, { exclude: ['name'] });
 register(User, { construct: true });
+register(User, { version: 2, migrate: (data, from) => (from < 2 ? { name: data.fullName } : data) });
 register(User, { construct: ['name'] });
 new Serializer({ construct: true });
 register(User, { serialize: (u) => u.name.length, deserialize: (n) => new User(n.toFixed()) });

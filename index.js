@@ -14,6 +14,7 @@
  */
 
 const TYPE = '$type';
+const VERSION = '$version'; // only written when it isn't 1
 const VALUE = '$value';
 const ID = '$id';
 const REF = '$ref';
@@ -26,6 +27,7 @@ const SPECIAL_NUMBERS = { NaN: NaN, Infinity: Infinity, '-Infinity': -Infinity, 
 const PENDING = Symbol('pending');
 
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const isVersion = (value) => Number.isSafeInteger(value) && value >= 1;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // Plain assignment would run the `__proto__` setter instead of creating a key.
@@ -453,6 +455,7 @@ class Encoder {
 
   instance(holder, key, value, entry) {
     const node = { [TYPE]: entry.name };
+    if (entry.version !== 1) node[VERSION] = entry.version;
     setOwn(holder, key, node);
     if (entry.serialize === null) {
       this.fields(node, value, entry.exclude);
@@ -607,7 +610,7 @@ class Decoder {
     }
 
     const entry = this.serializer._byName.get(type);
-    if (entry !== undefined) return this.instance(entry, payload, id);
+    if (entry !== undefined) return this.instance(entry, payload, id, this.savedVersion(entry, node));
 
     const builtin = builtins.get(type);
     if (builtin !== undefined) return builtin.decode(this, payload, id);
@@ -616,26 +619,79 @@ class Decoder {
     throw this.error(`Unknown type "${type}". Register the class before deserializing: register(${type})`);
   }
 
-  instance(entry, payload, id) {
+  // The class version a node was written with. Throws if it can't be brought to the current one.
+  savedVersion(entry, node) {
+    const version = hasOwn(node, VERSION) ? node[VERSION] : 1;
+    if (!isVersion(version)) throw this.error(`Invalid $version ${JSON.stringify(version)}`);
+    if (version > entry.version) {
+      throw this.error(
+        `Data for "${entry.name}" was saved with version ${version}, but only version ${entry.version} is registered`
+      );
+    }
+    if (version < entry.version && entry.migrate === null) {
+      throw this.error(
+        `Data for "${entry.name}" was saved with version ${version} and the class is now version ` +
+          `${entry.version}; pass a migrate function to register()`
+      );
+    }
+    return version;
+  }
+
+  migrate(entry, data, version) {
+    const migrated = entry.migrate(data, version);
+    if (entry.deserialize !== null ? migrated === undefined : !isObject(migrated)) {
+      throw this.error(`migrate for "${entry.name}" must return the migrated data`);
+    }
+    return migrated;
+  }
+
+  instance(entry, payload, id, version) {
+    const outdated = version !== entry.version;
     if (entry.deserialize !== null) {
       if (id !== undefined) this.refs.set(id, PENDING);
-      const data = this.child(payload, new Label(`.<${entry.name} data>`));
+      let data = this.child(payload, new Label(`.<${entry.name} data>`));
+      if (outdated) data = this.migrate(entry, data, version);
       return this.track(id, entry.deserialize(data));
     }
     if (!isObject(payload)) throw this.invalid(entry.name);
-    if (entry.construct !== false) return this.constructed(entry, payload, id);
+    if (entry.construct !== false) return this.constructed(entry, payload, id, version);
     const target =
       entry.errorBase !== null ? createError(entry.errorBase, entry.cls) : Object.create(entry.cls.prototype);
-    return this.fields(this.track(id, target), payload);
+    this.track(id, target); // before decoding or migrating, so cycles back to it resolve
+    if (outdated) return this.assign(target, this.migrate(entry, this.plain({}, payload), version));
+    return this.fields(target, payload);
   }
 
   // Fields passed to the constructor aren't assigned afterwards, so whatever it made of them stands.
-  constructed(entry, payload, id) {
-    const names = entry.construct === true ? [] : entry.construct;
+  constructed(entry, payload, id, version) {
+    const outdated = version !== entry.version;
+    if (entry.construct === true) {
+      const target = this.track(id, new entry.cls());
+      if (outdated) return this.assign(target, this.migrate(entry, this.plain({}, payload), version));
+      return this.fields(target, payload);
+    }
+    const names = entry.construct;
+    const skip = new Set(names);
     if (id !== undefined) this.refs.set(id, PENDING);
+    if (outdated) {
+      // The arguments come from the migrated data, so all of it is needed before constructing.
+      const data = this.migrate(entry, this.plain({}, payload), version);
+      const args = names.map((k) => (hasOwn(data, k) ? data[k] : undefined));
+      return this.assign(this.track(id, new entry.cls(...args)), data, skip);
+    }
     const args = names.map((k) => (hasOwn(payload, k) ? this.child(payload[k], k) : undefined));
     const target = this.track(id, new entry.cls(...args));
-    return this.fields(target, payload, new Set(names));
+    return this.fields(target, payload, skip);
+  }
+
+  // Like fields(), for values that are already decoded.
+  assign(target, values, skip) {
+    const isError = target instanceof Error;
+    for (const k of Object.keys(values)) {
+      if (skip !== undefined && skip.has(k)) continue;
+      defineField(target, k, values[k], !(isError && ERROR_FIELDS.includes(k)));
+    }
+    return target;
   }
 
   fields(target, payload, skip) {
@@ -701,6 +757,8 @@ function sameOptions(entry, opts) {
   if (opts.serialize !== undefined && (opts.serialize !== entry.serialize || opts.deserialize !== entry.deserialize)) {
     return false;
   }
+  if (opts.version !== undefined && opts.version !== entry.version) return false;
+  if (opts.migrate !== undefined && opts.migrate !== entry.migrate) return false;
   if (opts.construct !== undefined && JSON.stringify(opts.construct) !== JSON.stringify(entry.construct)) return false;
   if (opts.exclude === undefined) return true;
   const current = entry.exclude === null ? new Set() : entry.exclude;
@@ -734,11 +792,14 @@ class Serializer {
    *
    * @param {Function} cls
    * @param {string | { name?: string, exclude?: string[], construct?: boolean | string[],
+   *   version?: number, migrate?: Function,
    *   serialize?: Function, deserialize?: Function }} [options]
    *   A string is shorthand for { name }. The name defaults to cls.name, but minifiers
    *   rename classes, so pass an explicit name for anything that ships minified.
    *   construct: whether to call the constructor when restoring. `true` calls it without
    *   arguments; an array of property names passes the values of those properties.
+   *   version: a whole number to raise when saved data needs converting (default 1).
+   *   migrate: (data, fromVersion) => data, called for data saved with an older version.
    */
   register(cls, options) {
     if (typeof cls !== 'function' || cls.prototype === null || typeof cls.prototype !== 'object') {
@@ -767,6 +828,15 @@ class Serializer {
     }
     if (opts.exclude !== undefined && !(Array.isArray(opts.exclude) && opts.exclude.every((k) => typeof k === 'string'))) {
       throw new TypeError(`register(${name}): exclude must be an array of property names`);
+    }
+    if (opts.version !== undefined && !isVersion(opts.version)) {
+      throw new TypeError(`register(${name}): version must be a whole number, 1 or higher`);
+    }
+    if (opts.migrate !== undefined && typeof opts.migrate !== 'function') {
+      throw new TypeError(`register(${name}): migrate must be a function`);
+    }
+    if (opts.migrate !== undefined && (opts.version === undefined || opts.version === 1)) {
+      throw new TypeError(`register(${name}): migrate needs a version of 2 or higher`);
     }
     const isNameList = Array.isArray(opts.construct) && opts.construct.every((k) => typeof k === 'string');
     if (opts.construct !== undefined && typeof opts.construct !== 'boolean' && !isNameList) {
@@ -809,6 +879,8 @@ class Serializer {
       serialize: hasSerialize ? opts.serialize : null,
       deserialize: hasSerialize ? opts.deserialize : null,
       construct: opts.construct === undefined ? this._construct : isNameList ? [...opts.construct] : opts.construct,
+      version: opts.version === undefined ? 1 : opts.version,
+      migrate: opts.migrate === undefined ? null : opts.migrate,
       errorBase: errorBase === undefined ? null : errorBase.ctor,
     };
     this._byName.set(name, entry);

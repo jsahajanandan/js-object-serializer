@@ -476,6 +476,81 @@ test('construct defaults and validation', () => {
   assert.throws(() => new Serializer({ construct: ['x'] }), /construct must be/);
 });
 
+test('version is stored, and left out when it is 1', () => {
+  const s = new Serializer();
+  s.register(Address, { version: 1 });
+  s.register(User, { version: 2 });
+  assert.equal(s.serialize(new Address('Rome')), '{"$type":"Address","$value":{"city":"Rome"}}');
+  const user = new User('Ada');
+  user.address = user;
+  const text = s.serialize(user);
+  assert.equal(text, '{"$type":"User","$version":2,"$id":1,"$value":{"name":"Ada","address":{"$ref":1}}}');
+  assert.equal(s.serialize(s.deserialize(text)), text);
+});
+
+test('migrate converts old data and leaves current data alone', () => {
+  const calls = [];
+  const s = new Serializer();
+  s.register(User, {
+    version: 3,
+    migrate(data, from) {
+      calls.push(from);
+      if (from < 2) data = { name: data.fullName, since: data.since, address: data.address };
+      if (from < 3) data.active = true;
+      return data;
+    },
+  });
+  const since = { $type: 'Date', $value: '2020-01-01T00:00:00.000Z' };
+  const [v1, v2, v3] = s.decode([
+    { $type: 'User', $id: 1, $value: { fullName: 'Ada', since, address: { $ref: 1 } } },
+    { $type: 'User', $version: 2, $value: { name: 'Bob' } },
+    { $type: 'User', $version: 3, $value: { name: 'Cy' } },
+  ]);
+  assert.deepEqual(calls, [1, 2]);
+  assert.equal(v1.greet(), 'Hi, Ada');
+  assert.ok(v1.since instanceof Date);
+  assert.equal(v1.address, v1);
+  assert.ok(v1.active && !('fullName' in v1));
+  assert.ok(v2 instanceof User && v2.active);
+  assert.ok(!('active' in v3));
+});
+
+test('migrate runs before constructors and hooks, and works for errors', () => {
+  const migrate = (data) => ({ ...data, name: data.old });
+  const old = { $type: 'User', $value: { old: 'Ada' } };
+  const load = (options) => {
+    const s = new Serializer();
+    s.register(User, { version: 2, migrate, ...options });
+    return s.decode(old);
+  };
+  assert.equal(load({ construct: ['name'] }).name, 'Ada');
+  assert.equal(load({ construct: true }).name, 'Ada');
+  assert.ok('address' in load({ construct: true }));
+  assert.equal(load({ serialize: (u) => ({ ...u }), deserialize: (d) => new User(d.name) }).name, 'Ada');
+
+  class AppError extends Error {}
+  const s = new Serializer();
+  s.register(AppError, { version: 2, migrate: (data) => ({ ...data, code: 1 }) });
+  const error = s.decode({ $type: 'AppError', $value: { message: 'm', stack: 'st' } });
+  assert.equal(error.message, 'm');
+  assert.deepEqual(Object.keys(error), ['code']);
+});
+
+test('version problems are reported', () => {
+  const s = new Serializer();
+  s.register(User, { version: 2 });
+  s.register(Address, { version: 2, migrate() {} });
+  const load = (type, version) => () => s.decode([{ $type: type, $version: version, $value: {} }]);
+  assert.throws(load('User', 1), /version 1 and the class is now version 2.*\$\[0\]/);
+  assert.throws(load('User', 3), /saved with version 3, but only version 2/);
+  assert.throws(load('User', '2'), /Invalid \$version/);
+  assert.throws(load('Address', 1), /must return the migrated data/);
+  assert.throws(() => s.register(User, { version: 3 }), /different options/);
+  assert.throws(() => s.register(Admin, { version: 0 }), /whole number/);
+  assert.throws(() => s.register(Admin, { version: 2, migrate: 'x' }), /must be a function/);
+  assert.throws(() => s.register(Admin, { migrate: (d) => d }), /needs a version/);
+});
+
 // Random object graphs with shared references and cycles. Seeded, so failures are reproducible.
 function randomGraph(seed) {
   let state = seed;

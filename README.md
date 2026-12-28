@@ -62,6 +62,7 @@ Makes a class serializable and returns it. `options` is a name, or an object wit
 | `name` | Name stored in the JSON. Defaults to `cls.name`. Set it explicitly if your code is minified, since minifiers rename classes. |
 | `exclude` | Array of property names to leave out. |
 | `construct` | Whether to run the constructor when restoring: `false` (default), `true`, or an array of property names. See [below](#running-the-constructor). |
+| `version`, `migrate` | Convert data saved by older versions of the class. See [below](#changing-your-classes). |
 | `serialize`, `deserialize` | Custom hooks, see below. Must be given together. |
 
 ```js
@@ -176,10 +177,38 @@ Deserializing never runs code from the JSON, can't create classes you haven't re
 
 ## Changing your classes
 
-Saved JSON outlives the code that wrote it:
+Saved JSON outlives the code that wrote it. When a change to a class means old data no longer fits, raise its `version` and convert old data in `migrate`:
 
-- Renaming a class breaks old data unless you keep its name: `register(NewName, 'OldName')`.
-- Properties added to a class later are missing from instances restored from old data, unless you use `construct` to let the constructor set defaults.
+```js
+// Version 1 had a single `name`. Version 2 split it. Version 3 added `active`.
+class Person {
+  constructor(first, last) {
+    this.first = first;
+    this.last = last;
+    this.active = true;
+  }
+}
+
+register(Person, {
+  version: 3,
+  migrate(data, fromVersion) {
+    if (fromVersion < 2) {
+      const [first, last] = data.name.split(' ');
+      data = { first, last };
+    }
+    if (fromVersion < 3) data.active = true;
+    return data;
+  },
+});
+```
+
+- The version is stored with each instance as `$version`. Data without one counts as version 1, so you can start using versions later, when you first need them.
+- `migrate` runs once per outdated instance, before the constructor or `deserialize` hook. It receives the saved properties, already restored (a `Date` is a `Date`), or whatever your `serialize` hook returned. It must return the new data.
+- Old data without a `migrate` function throws, and so does data from a newer version than the one registered.
+- Changes to a class are not detected automatically: you have to raise the version. Changing only methods doesn't need a new version.
+- In circular structures, objects that `migrate` reaches through `data` may not be fully restored yet.
+
+If you rename a class, keep its stored name: `register(NewName, 'OldName')`.
 
 ## Limitations
 
