@@ -12,6 +12,13 @@ export interface RegisterOptions<T = any, Data = any> {
    * arguments and assigns the rest. Can't be combined with hooks.
    */
   construct?: boolean | readonly string[];
+  /** Raise this whole number when saved data needs converting. Defaults to 1. */
+  version?: number;
+  /**
+   * Converts data saved with an older version and returns it. Receives the saved properties, or
+   * what `serialize` returned if the class has hooks. Data saved without a version is version 1.
+   */
+  migrate?: (data: any, fromVersion: number) => unknown;
   /** Returns the data to store for an instance. Must be given together with `deserialize`. */
   serialize?: (instance: T) => Data;
   /** Rebuilds an instance from the data returned by `serialize`. */
